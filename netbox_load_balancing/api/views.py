@@ -1,3 +1,4 @@
+from django.db import router, transaction
 from rest_framework.routers import APIRootView
 from netbox.api.viewsets import NetBoxModelViewSet
 
@@ -80,6 +81,14 @@ class VirtualIPViewSet(NetBoxModelViewSet):
     queryset = VirtualIP.objects.prefetch_related("tags")
     serializer_class = VirtualIPSerializer
     filterset_class = VirtualIPFilterSet
+
+    def create(self, request, *args, **kwargs):
+        with transaction.atomic(using=router.db_for_write(VirtualIP)):
+            return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        with transaction.atomic(using=router.db_for_write(VirtualIP)):
+            return super().update(request, *args, **kwargs)
 
 
 class HealthMonitorViewSet(NetBoxModelViewSet):
