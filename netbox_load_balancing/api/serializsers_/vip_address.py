@@ -1,4 +1,3 @@
-from django.core.exceptions import ObjectDoesNotExist
 from drf_spectacular.utils import extend_schema_field
 from rest_framework.serializers import (
     HyperlinkedIdentityField,
@@ -13,7 +12,8 @@ from ipam.api.serializers import IPAddressSerializer
 
 from ipam.models import IPAddress
 from netbox_load_balancing.api.serializers import VirtualIPPoolSerializer
-from netbox_load_balancing.models import VirtualIP, VirtualIPPool
+from netbox_load_balancing.models import VirtualIP
+from netbox_load_balancing.utils import _find_free_ip
 
 
 class VirtualIPSerializer(PrimaryModelSerializer):
@@ -66,66 +66,42 @@ class VirtualIPSerializer(PrimaryModelSerializer):
     def validate(self, data):
         error_message = {}
         if isinstance(data, dict):
-            if (virtual_pool := data.get("virtual_pool")) is not None:
-                try:
-                    virtual_pool = VirtualIPPool.objects.get(name=virtual_pool)
-                except ObjectDoesNotExist:
-                    error_message["virtual_pool"] = ["Virtual Pool does not exist"]
+            virtual_pool = data.get("virtual_pool") or getattr(
+                self.instance, "virtual_pool", None
+            )
+            if virtual_pool is not None:
+                q = virtual_pool.virtualippoolassignment_related.filter(
+                    disabled=False
+                )
+                if not q.exists():
+                    error_message_virtual_pool = "No Prefixes or IP Ranges have been assigned to this Virtual Pool"
+                    error_message["virtual_pool"] = [error_message_virtual_pool]
                     raise ValidationError(error_message)
 
                 if (address := data.get("address")) is not None:
-                    q = virtual_pool.virtualippoolassignment_related.filter(
-                        disabled=False
-                    )
-                    if not q:
-                        error_message_virtual_pool = "No Prefixes or IP Ranges have been assigned to this Virtual Pool"
-                        error_message["virtual_pool"] = [error_message_virtual_pool]
-                        raise ValidationError(error_message)
-                    for item in q:
-                        if address in item.assigned_object.get_child_ips():
-                            return data
-                    error_message_address = "Address is not in Prefix or Range associated to this Virtual Pool"
-                    error_message["address"] = [error_message_address]
-                else:
-                    q = virtual_pool.virtualippoolassignment_related.filter(
-                        disabled=False
-                    ).order_by("weight")
-                    if not q:
-                        error_message_virtual_pool = "No Prefixes or IP Ranges have been assigned to this Virtual Pool"
-                        error_message["virtual_pool"] = [error_message_virtual_pool]
-                    else:
-                        for item in q:
-                            if (
-                                hasattr(item.assigned_object, "first_available_ip")
-                                and item.assigned_object.first_available_ip
-                            ):
-                                address = IPAddress.objects.create(
-                                    address=item.assigned_object.first_available_ip,
-                                    status="active",
-                                    dns_name=data.get("dns_name"),
-                                    vrf=item.assigned_object.vrf,
-                                    tenant_id=item.assigned_object.tenant,
-                                )
-                                data["address"] = address
-                            elif (
-                                hasattr(item.assigned_object, "get_first_available_ip")
-                                and item.assigned_object.get_first_available_ip()
-                            ):
-                                address = IPAddress.objects.create(
-                                    address=item.assigned_object.get_first_available_ip(),
-                                    status="active",
-                                    dns_name=data.get("dns_name"),
-                                    vrf=item.assigned_object.vrf,
-                                    tenant_id=item.assigned_object.tenant,
-                                )
-                                data["address"] = address
-                            else:
-                                continue
-                    if data.get("address") is None:
+                    if not any(
+                        item.assigned_object.get_child_ips()
+                        .filter(pk=address.pk)
+                        .exists()
+                        for item in q
+                    ):
+                        error_message_address = "Address is not in Prefix or Range associated to this Virtual Pool"
+                        error_message["address"] = [error_message_address]
+                elif self.instance is None or self.instance.address_id is None:
+                    ip, obj = _find_free_ip(virtual_pool)
+                    if ip is None:
                         error_message_address = (
                             "No free IP addresses assigned to this Virtual Pool"
                         )
                         error_message["address"] = [error_message_address]
+                    else:
+                        data["address"] = IPAddress.objects.create(
+                            address=ip,
+                            status="active",
+                            dns_name=data.get("dns_name") or "",
+                            vrf=obj.vrf,
+                            tenant=obj.tenant,
+                        )
         if error_message:
             raise ValidationError(error_message)
         return super().validate(data)

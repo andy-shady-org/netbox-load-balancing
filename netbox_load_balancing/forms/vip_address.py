@@ -1,5 +1,5 @@
 from django import forms
-from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
 from django.utils.translation import gettext_lazy as _
 
 from netbox.forms import (
@@ -28,6 +28,7 @@ from netbox_load_balancing.models import (
     VirtualIP,
     VirtualIPPool,
 )
+from netbox_load_balancing.utils import _find_free_ip
 
 __all__ = (
     "VirtualIPForm",
@@ -92,14 +93,9 @@ class VirtualIPForm(TenancyForm, PrimaryModelForm):
 
     def clean(self):
         super().clean()
+        self._pending_ip = None
         error_message = {}
         if (virtual_pool := self.cleaned_data.get("virtual_pool")) is not None:
-            try:
-                virtual_pool = VirtualIPPool.objects.get(name=virtual_pool)
-            except ObjectDoesNotExist:
-                error_message["virtual_pool"] = ["Virtual Pool does not exist"]
-                raise forms.ValidationError(error_message)
-
             if (address := self.cleaned_data.get("address")) is not None:
                 q = virtual_pool.virtualippoolassignment_related.filter(disabled=False)
                 if not q:
@@ -128,40 +124,32 @@ class VirtualIPForm(TenancyForm, PrimaryModelForm):
                     error_message_virtual_pool = "No Prefixes or IP Ranges have been assigned to this Virtual Pool"
                     error_message["virtual_pool"] = [error_message_virtual_pool]
                     raise forms.ValidationError(error_message)
-                for item in q:
-                    if (
-                        hasattr(item.assigned_object, "first_available_ip")
-                        and item.assigned_object.first_available_ip
-                    ):
-                        address = IPAddress.objects.create(
-                            address=item.assigned_object.first_available_ip,
-                            status="active",
-                            dns_name=self.cleaned_data.get("dns_name"),
-                            vrf=item.assigned_object.vrf,
-                            tenant_id=item.assigned_object.tenant,
-                        )
-                        self.cleaned_data["address"] = address
-                    elif (
-                        hasattr(item.assigned_object, "get_first_available_ip")
-                        and item.assigned_object.get_first_available_ip()
-                    ):
-                        address = IPAddress.objects.create(
-                            address=item.assigned_object.get_first_available_ip(),
-                            status="active",
-                            dns_name=self.cleaned_data.get("dns_name"),
-                            vrf=item.assigned_object.vrf,
-                            tenant_id=item.assigned_object.tenant,
-                        )
-                        self.cleaned_data["address"] = address
-                    else:
-                        continue
-                if self.cleaned_data.get("address") is None:
+                ip, obj = _find_free_ip(virtual_pool)
+                if ip is None:
                     error_message_address = (
                         "No free IP addresses assigned to this Virtual Pool"
                     )
                     error_message["address"] = [error_message_address]
                     raise forms.ValidationError(error_message)
+                # Defer creating the IPAddress until save() so that nothing is
+                # written to the database if validation or saving fails.
+                self._pending_ip = (ip, obj)
         return self.cleaned_data
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if getattr(self, "_pending_ip", None) is not None:
+                ip, obj = self._pending_ip
+                address = IPAddress.objects.create(
+                    address=ip,
+                    status="active",
+                    dns_name=self.cleaned_data.get("dns_name") or "",
+                    vrf=obj.vrf,
+                    tenant=obj.tenant,
+                )
+                self.instance.address = address
+                self.cleaned_data["address"] = address
+            return super().save(*args, **kwargs)
 
 
 class VirtualIPFilterForm(
@@ -238,12 +226,6 @@ class VirtualIPImportForm(PrimaryModelImportForm):
         super().clean()
         error_message = {}
         if (virtual_pool := self.cleaned_data.get("virtual_pool")) is not None:
-            try:
-                virtual_pool = VirtualIPPool.objects.get(name=virtual_pool)
-            except ObjectDoesNotExist:
-                error_message["virtual_pool"] = ["Virtual Pool does not exist"]
-                raise forms.ValidationError(error_message)
-
             if (address := self.cleaned_data.get("address")) is not None:
                 q = virtual_pool.virtualippoolassignment_related.filter(disabled=False)
                 if not q:
@@ -283,6 +265,7 @@ class VirtualIPImportForm(PrimaryModelImportForm):
                             dns_name=self.cleaned_data.get("dns_name"),
                         )
                         self.cleaned_data["address"] = address
+                        break
                     elif (
                         hasattr(item.assigned_object, "get_first_available_ip")
                         and item.assigned_object.get_first_available_ip()
@@ -293,6 +276,7 @@ class VirtualIPImportForm(PrimaryModelImportForm):
                             dns_name=self.cleaned_data.get("dns_name"),
                         )
                         self.cleaned_data["address"] = address
+                        break
                     else:
                         continue
                 if self.cleaned_data.get("address") is None:
