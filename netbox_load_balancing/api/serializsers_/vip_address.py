@@ -70,9 +70,7 @@ class VirtualIPSerializer(PrimaryModelSerializer):
                 self.instance, "virtual_pool", None
             )
             if virtual_pool is not None:
-                q = virtual_pool.virtualippoolassignment_related.filter(
-                    disabled=False
-                )
+                q = virtual_pool.virtualippoolassignment_related.filter(disabled=False)
                 if not q.exists():
                     error_message_virtual_pool = "No Prefixes or IP Ranges have been assigned to this Virtual Pool"
                     error_message["virtual_pool"] = [error_message_virtual_pool]
